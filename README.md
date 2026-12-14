@@ -4,7 +4,7 @@ A small bash + [whiptail](https://en.wikipedia.org/wiki/Whiptail) TUI for the fo
 
 Inspired, aesthetically at least, by Slackware's `pkgtool`:
 
-<img src="docs/Screenshot_20261214_183611.png" width="720">
+![](docs/Screenshot_20261214_183527.png)
 
 <details><summary><sup>ASCII representation</sup></summary><code>
 ┌─────────────────┤ Installed AppImages ├─────────────────┐
