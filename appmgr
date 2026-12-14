@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+#
+# appmgr — a whiptail TUI for managing AppImages (built for NixOS)
+#
+# Usage:   ./appmgr [directory]        (default: ~/Applications)
+#
+# Configuration via environment variables:
+#   APPMGR_DIR      AppImage directory         (default: ~/Applications)
+#   APPMGR_RUNNER   launcher command           (default: appimage-run)
+#
+# Apps are launched as:  $APPMGR_RUNNER <file>
+# Files are listed regardless of version; versions are grouped per app
+# and shown newest-first.
+#
+set -u
+shopt -s nullglob nocaseglob
+
+DIR="${APPMGR_DIR:-${1:-$HOME/Applications}}"
+RUNNER="${APPMGR_RUNNER:-appimage-run}"
+
+# ---------------------------------------------------------------- backend --
+if command -v whiptail >/dev/null 2>&1; then
+    WT=(whiptail --backtitle "AppImage Manager — $DIR")
+elif command -v dialog >/dev/null 2>&1; then
+    WT=(dialog --backtitle "AppImage Manager — $DIR")
+else
+    echo "appmgr: need 'whiptail' (package: newt) or 'dialog' in PATH." >&2
+    echo "On NixOS:  nix-shell -p newt      # or:  nix-shell -p dialog" >&2
+    exit 1
+fi
+
+RC=0   # last menu/dialog exit status (1 = Cancel, 255 = Esc)
+
+# ---------------------------------------------------------------- helpers --
+msg() {                    # msg <title> <text>
+    local t=$1 text=$2 h w
+    h=$(( $(printf '%s\n' "$text" | wc -l) + 2 ))
+    w=$(( $(printf '%s\n' "$text" | wc -L) + 4 ))
+    (( w < 45 )) && w=45; (( w > 100 )) && w=100
+    "${WT[@]}" --title "$t" --msgbox "$text" "$h" "$w" || RC=$?
+}
+
+menu() {                   # menu <title> <prompt> h w listheight items...  -> tag on stdout
+    RC=0; local tag
+    tag=$("${WT[@]}" --title "$1" --menu "$2" "$3" "$4" "$5" "${@:6}" 3>&1 1>&2 2>&3) || RC=$?
+    printf '%s' "$tag"
+}
+
+yesno() {                  # yesno <title> <text>
+    "${WT[@]}" --title "$1" --yesno "$2" 10 65
+}
+
+input() {                  # input <title> <prompt> <initial>  -> value on stdout
+    local v
+    v=$("${WT[@]}" --title "$1" --inputbox "$2" 10 75 "$3" 3>&1 1>&2 2>&3) || RC=$?
+    printf '%s' "$v"
+}
+
+die() { echo "appmgr: $*" >&2; exit 1; }
+
+# -------------------------------------------------------- filename parsing --
+# Heuristic:  strip known platform/arch suffixes (-linux-x86_64, -amd64, ...),
+# then take a trailing "-<version>" token as the version. Anything that does
+# not match falls back to: name = whole basename, version = "(unknown)".
+strip_platform_suffixes() {
+    local s=$1
+    local pat='-(x86_64|x64|i386|i686|amd64|aarch64|arm64|armhf|armv7l|armv6|[Ww]in(32|64|dows)?|[Ll]inux|macos|darwin|musl|gnu)'
+    while [[ $s =~ $pat$ ]]; do
+        s=${s%"${BASH_REMATCH[0]}"}
+    done
+    printf '%s' "$s"
+}
+
+parse_appimage() {         # parse_appimage <file>  -> sets PARSED_NAME PARSED_VER
+    local base=${1##*/} stripped
+    base=${base%.appimage}          # nocaseglob makes ext case irrelevant,
+    base=${base%.AppImage}          # strip both spellings defensively
+    stripped=$(strip_platform_suffixes "$base")
+    if [[ $stripped =~ -([0-9][0-9A-Za-z.+~-]*)$ ]]; then
+        PARSED_VER=${BASH_REMATCH[1]}
+        PARSED_NAME=${stripped%"-${PARSED_VER}"}
+    else
+        PARSED_NAME=$stripped
+        PARSED_VER=''
+    fi
+    # sanity: a bare or empty name means the heuristic failed
+    if [[ -z $PARSED_NAME ]]; then
+        PARSED_NAME=$base; PARSED_VER=''
+    fi
+}
+
+human_size() {             # bytes -> human readable, pure bash (no bc/awk)
+    local b=${1:-0} u=0 int tenth
+    local units=(B KiB MiB GiB TiB)
+    local scaled=$(( b * 10 ))
+    while (( scaled >= 10240 && u < 4 )); do
+        scaled=$(( (scaled + 512) / 1024 ))
+        (( u++ ))
+    done
+    int=$(( scaled / 10 )); tenth=$(( scaled % 10 ))
+    printf '%d.%d %s' "$int" "$tenth" "${units[u]}"
+}
+
+file_size() { stat -c %s "$1" 2>/dev/null || echo 0; }
+
+# ------------------------------------------------------------ state arrays --
+FILES=()      # absolute path,       index = file id
+GNAMES=()     # parsed app name,     index = file id
+GVERS=()      # parsed version ('' if none)
+declare -A GROUP_MEMS   # app name -> newline separated "ver<TAB>path<TAB>base"
+G_KEYS=()     # sorted app names,    index = group id
+G_FILEIDS=()  # space-separated file ids per group
+
+scan() {
+    FILES=(); GNAMES=(); GVERS=(); GROUP_MEMS=(); G_KEYS=(); G_FILEIDS=()
+    local f name ver row
+    for f in "$DIR"/*.AppImage; do
+        [[ -f $f ]] || continue
+        parse_appimage "$f"
+        name=$PARSED_NAME
+        ver=${PARSED_VER:-(unknown)}
+        row="$ver"$'\t'"$f"$'\t'"$(basename "$f")"
+        # NOTE: associative array — the subscript MUST be "$name", a bare
+        # `name` would be the literal key "name" (see v1 regression).
+        GROUP_MEMS["$name"]+=${GROUP_MEMS["$name"]:-}$'\n'"$row"
+    done
+    if (( ${#GROUP_MEMS[@]} > 0 )); then
+        mapfile -t G_KEYS < <(printf '%s\n' "${!GROUP_MEMS[@]}" | LC_ALL=C sort)
+    fi
+    local id=0 g sorted row
+    for g in "${G_KEYS[@]}"; do
+        # newest version first: reverse-version sort; (unknown) sinks below real versions
+        mapfile -t sorted < <(printf '%s' "${GROUP_MEMS[$g]}" | sed 1d | \
+            LC_ALL=C sort -t$'\t' -k1,1rV -k3,3)
+        local list=''
+        for row in "${sorted[@]}"; do
+            IFS=$'\t' read -r ver f _ <<<"$row"
+            FILES[id]=$f; GNAMES[id]=$g; GVERS[id]=$ver
+            list+=" $id"
+            (( id++ ))
+        done
+        G_FILEIDS+=("${list# }")
+    done
+}
+
+# ------------------------------------------------------------------ actions --
+act_run_fg() {
+    local f=$1 rc
+    printf '\nLaunching: %s %s\n(ctrl-c to abort)\n---\n' "$RUNNER" "$(basename "$f")"
+    "$RUNNER" "$f"; rc=$?
+    printf -- '---\n'
+    msg "Exit status" "$RUNNER exited with status $rc"
+}
+
+act_run_bg() {
+    local f=$1 pid
+    nohup "$RUNNER" "$f" </dev/null >/dev/null 2>&1 &
+    pid=$!
+    disown "$pid" 2>/dev/null
+    msg "Launched" "Started in background (PID $pid):\n$RUNNER $(basename "$f")\n\nOutput was discarded. Check 'ps' to verify it is running."
+}
+
+act_info() {
+    local f=${FILES[ID]} perms size mtime target line
+    perms=$(stat -c '%A (%a)' "$f" 2>/dev/null)
+    size=$(human_size "$(file_size "$f")")
+    mtime=$(stat -c '%y' "$f" 2>/dev/null | cut -d. -f1)
+    target=$(readlink -f "$f" 2>/dev/null)
+    line="Name:        $(basename "$f")
+Parsed app:  ${GNAMES[ID]:-$PARSED_NAME}
+Version:     ${GVERS[ID]:-$PARSED_VER}
+Size:        $size
+Permissions: $perms $([[ -x $f ]] && echo '(executable)' || echo '(NOT executable)')
+Modified:    $mtime
+Path:        $f"
+    [[ -n $target && $target != "$f" ]] && line+=$'\n'"Resolves to: $target"
+    msg "File info" "$line"
+}
+
+act_rename() {
+    local f=${FILES[ID]} dir new
+    dir=$(dirname "$f")
+    new=$(input "Rename" "New file name for $(basename "$f"):" "$(basename "$f")")
+    (( RC != 0 )) && return
+    new=${new//\//}                       # no paths, just a filename
+    [[ -z $new || $new == "$(basename "$f")" ]] && return
+    if [[ -e $dir/$new ]]; then
+        msg "Rename failed" "Target already exists:\n$dir/$new"
+        return
+    fi
+    if mv -n -- "$f" "$dir/$new"; then
+        FILES[ID]=$dir/$new               # keep working with the renamed file
+        msg "Renamed" "$(basename "$f")  →  $new"
+    else
+        msg "Rename failed" "mv returned an error."
+    fi
+}
+
+act_toggle_x() {
+    local f=${FILES[ID]}
+    if [[ -x $f ]]; then
+        if yesno "Revoke execute bit?" \
+            "Remove execute permission from:\n$(basename "$f")\n\nNote: some launchers execute the file directly and need +x.\nIf launches start failing, toggle it back on."
+        then
+            chmod a-x -- "$f" && \
+                msg "Done" "Execute bit removed. Permissions now:\n$(stat -c '%A (%a)' "$f")"
+        fi
+    else
+        if yesno "Set execute bit?" "Add execute permission to:\n$(basename "$f")"; then
+            chmod u+x -- "$f" && \
+                msg "Done" "Execute bit added. Permissions now:\n$(stat -c '%A (%a)' "$f")"
+        fi
+    fi
+}
+
+act_delete() {
+    local f=${FILES[ID]}
+    yesno "Delete file?" \
+        "Permanently delete:\n$(basename "$f")\n\nThis cannot be undone (it does not go to trash)." \
+        || return
+    if rm -f -- "$f" && [[ ! -e $f ]]; then
+        msg "Deleted" "$(basename "$f") removed."
+        DIRTY=1
+    else
+        msg "Delete failed" "Could not delete the file (permissions?)."
+    fi
+}
+
+action_menu() {
+    local f=$1 choice xlabel
+    while true; do
+        if [[ -x $f ]]; then xlabel='Revoke execute bit (-x)'; else xlabel='Set execute bit (+x)'; fi
+        local -a items=(
+            "1" "Run (foreground — waits, shows exit status)"
+            "2" "Run (detached — background, output discarded)"
+            "i" "File info"
+            "r" "Rename"
+            "x" "$xlabel"
+            "d" "Delete"
+            "b" "Back"
+        )
+        choice=$(menu "Actions — $(basename "$f")" \
+            "v${GVERS[ID]} · $([[ -x $f ]] && echo '+x' || echo 'no +x') · $(human_size "$(file_size "$f")")" \
+            0 0 0 "${items[@]}")
+        (( RC != 0 )) && return
+        case $choice in
+            1) act_run_fg   "$f" ;;
+            2) act_run_bg   "$f" ;;
+            i) act_info     "$f" ;;
+            r) act_rename   "$f"; f=${FILES[ID]} ;;
+            x) act_toggle_x "$f" ;;
+            d) act_delete   "$f"; [[ ${DIRTY:-0} == 1 ]] && return ;;
+            b|*) return ;;
+        esac
+    done
+}
+
+# ------------------------------------------------------------------- menus --
+version_menu() {           # version_menu <group id>
+    local gid=$1
+    local g=${G_KEYS[gid]} choice id desc
+    while true; do
+        local -a items=()
+        for id in ${G_FILEIDS[gid]}; do
+            desc="v${GVERS[id]}"
+            desc+="  ·  $([[ -x ${FILES[id]} ]] && echo '+x' || echo 'no-x')"
+            desc+="  ·  $(human_size "$(file_size "${FILES[id]}")")"
+            items+=("$id" "$desc")
+        done
+        items+=("BACK" "← back to app list")
+        choice=$(menu "App: $g" "Choose a version (newest first) — action menu opens next" 0 0 0 "${items[@]}")
+        (( RC != 0 )) && return
+        [[ $choice == BACK ]] && return
+        ID=$choice
+        action_menu "${FILES[ID]}"
+        (( ${DIRTY:-0} == 1 )) && return    # file deleted → rescan upstream
+    done
+}
+
+main_menu() {
+    local choice gi g count suffix
+    local -a ids
+    while true; do
+        DIRTY=0
+        scan
+        if (( ${#G_KEYS[@]} == 0 )); then
+            msg "Nothing here" "No *.AppImage files found in:\n$DIR"
+            return
+        fi
+        local -a items=()
+        for gi in "${!G_KEYS[@]}"; do
+            g=${G_KEYS[gi]}
+            # count = number of ids in the group's id list (NOT its first id!)
+            read -ra ids <<<"${G_FILEIDS[gi]}"
+            count=${#ids[@]}
+            suffix=''
+            (( count != 1 )) && suffix=s
+            items+=("$gi" "$g  (${count} version${suffix})")
+        done
+        items+=("QUIT" "Exit appmgr")
+        choice=$(menu "Installed AppImages" \
+            "${#FILES[@]} file(s) · ${#G_KEYS[@]} app(s) — pick an app to expand versions" 0 0 0 "${items[@]}")
+        [[ $RC != 0 || $choice == QUIT ]] && return
+        version_menu "$choice"
+    done
+}
+
+# -------------------------------------------------------------------- main --
+[[ -d $DIR ]] || die "directory not found: $DIR  (set APPMGR_DIR or pass as argument)"
+command -v "$RUNNER" >/dev/null 2>&1 || echo "appmgr: warning: '$RUNNER' not found in PATH; launching may fail." >&2
+trap 'tput cnorm 2>/dev/null; clear' EXIT
+main_menu
+
